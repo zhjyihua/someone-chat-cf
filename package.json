@@ -1,0 +1,1 @@
+{"devDependencies":{"wrangler":"^4.0.0","ws":"^8.18.0"},"name":"someonechat-cf","private":true,"scripts":{"deploy":"wrangler deploy","dev":"wrangler dev --port 8787"},"type":"module","version":"1.0.0"}
