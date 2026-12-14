@@ -106,6 +106,12 @@ body[data-theme="black"] .warnb{background:#3a2f1a;color:#f0cf9a;border-color:#5
 .callbar{display:flex;gap:9px;align-items:center;padding:10px 16px;background:var(--card);border-bottom:1px solid var(--border);font-size:14px;flex-wrap:wrap}
 .callbar span{flex:1;min-width:140px}
 .videobox{position:relative;background:#111;border-bottom:1px solid var(--border)}
+.sharemodal{position:fixed;inset:0;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;z-index:60;padding:16px}
+.sharecard{background:var(--card);color:var(--text);border-radius:14px;padding:18px;max-width:480px;width:100%;box-shadow:0 12px 40px rgba(0,0,0,.3)}
+.sharecard h3{margin:0 0 8px;font-size:16px}
+.sharenote{font-size:12.5px;color:var(--muted);margin:0 0 10px;line-height:1.5}
+.sharecard textarea{width:100%;box-sizing:border-box;border:1px solid var(--border);border-radius:10px;padding:10px;font-size:14px;font-family:inherit;resize:vertical;background:var(--bg);color:inherit}
+.sharebtns{display:flex;gap:8px;margin-top:12px;flex-wrap:wrap}
 .videobox #remotevideo{width:100%;max-height:46vh;display:block;background:#111}
 .videobox #localvideo{position:absolute;right:12px;bottom:52px;width:110px;border-radius:12px;border:2px solid rgba(255,255,255,.6);background:#222}
 .callctrls{display:flex;gap:9px;justify-content:center;padding:9px;background:#111}
@@ -212,12 +218,25 @@ body[data-theme="black"] .warnb{background:#3a2f1a;color:#f0cf9a;border-color:#5
         <span class="partnerinfo" id="partnerinfo"></span>
         <button class="hbtn" id="filebtn" disabled>📎 <span data-i="file">File</span></button>
         <button class="hbtn" id="videobtn" disabled>📹 <span data-i="video">Video</span></button>
+        <button class="hbtn" id="sharebtn">𝕏 <span data-i="shareX">Share</span></button>
         <button class="hbtn" id="nextbtn" data-i="next">Next person</button>
         <button class="hbtn" id="blockbtn" data-i="block">Block</button>
         <button class="hbtn danger" id="reportbtn" data-i="report">Report</button>
         <button class="hbtn" id="endbtn" data-i="end">End chat</button>
       </div>
       <input type="file" id="fileinput" class="hidden">
+      <div class="sharemodal hidden" id="sharemodal">
+        <div class="sharecard">
+          <h3 id="sharetitle">Share this chat</h3>
+          <p class="sharenote" id="sharenote"></p>
+          <textarea id="sharetext" rows="9"></textarea>
+          <div class="sharebtns">
+            <button class="hbtn" id="sharepost">𝕏 Post to X</button>
+            <button class="hbtn" id="shareimg">🖼 Save image</button>
+            <button class="hbtn" id="shareclose">✕</button>
+          </div>
+        </div>
+      </div>
       <div class="callbar hidden" id="callbar">
         <span id="callbartext"></span>
         <button class="hbtn" id="callaccept" data-i="accept">Accept</button>
@@ -572,6 +591,69 @@ function applyRtcLang(){
 }
 applyRtcLang();
 $("langsel").addEventListener("change",applyRtcLang);
+
+// ---------- share chat to X ----------
+const SHARE_I18N={
+ en:{shareX:"Share",title:"Share this chat",note:"This includes the other person's words too. Check the text before posting — you can edit it. Names are replaced with Me / Stranger.",me:"Me",them:"Stranger",post:"𝕏 Post to X",img:"🖼 Save image",empty:"No messages to share yet.",footer:"Anonymous chat on"},
+ ja:{shareX:"共有",title:"このチャットを共有",note:"相手の発言も含まれます。投稿前に確認してください（編集できます）。名前は「私 / 相手」に置き換えられます。",me:"私",them:"相手",post:"𝕏 Xに投稿",img:"🖼 画像を保存",empty:"共有できるメッセージがまだありません。",footer:"匿名チャット"},
+ ko:{shareX:"공유",title:"이 대화 공유",note:"상대방의 말도 포함됩니다. 게시 전에 확인하세요(수정 가능). 이름은 나 / 상대방으로 바뀝니다.",me:"나",them:"상대방",post:"𝕏 X에 게시",img:"🖼 이미지 저장",empty:"공유할 메시지가 아직 없습니다.",footer:"익명 채팅"},
+ zh:{shareX:"分享",title:"分享这段聊天",note:"内容包含对方说的话。发布前请检查，可以修改。名字会替换成“我 / 对方”。",me:"我",them:"对方",post:"𝕏 发到 X",img:"🖼 保存图片",empty:"还没有可分享的消息。",footer:"匿名聊天 ·"}
+};
+function st(){return SHARE_I18N[lang]||SHARE_I18N.en;}
+function collectChat(){
+  const out=[];
+  document.querySelectorAll("#log .msg").forEach(r=>{
+    const b=r.querySelector(".b");if(!b)return;
+    out.push({me:r.classList.contains("me"),text:b.textContent});
+  });
+  return out;
+}
+function shareTextOf(msgs){
+  const s=st();
+  const lines=msgs.map(m=>(m.me?s.me:s.them)+": "+m.text);
+  return lines.join("\n")+"\n\n"+s.footer+" "+location.host;
+}
+$("sharebtn").onclick=()=>{
+  const msgs=collectChat();const s=st();
+  if(!msgs.length){sysMsg(s.empty);return;}
+  $("sharetitle").textContent=s.title;$("sharenote").textContent=s.note;
+  $("sharepost").textContent=s.post;$("shareimg").textContent=s.img;
+  $("sharetext").value=shareTextOf(msgs);
+  $("sharemodal").classList.remove("hidden");
+};
+$("shareclose").onclick=()=>$("sharemodal").classList.add("hidden");
+$("sharemodal").addEventListener("click",e=>{if(e.target.id==="sharemodal")$("sharemodal").classList.add("hidden");});
+$("sharepost").onclick=()=>{
+  let text=$("sharetext").value.trim();
+  if(text.length>260)text=text.slice(0,257)+"…";
+  window.open("https://x.com/intent/post?text="+encodeURIComponent(text),"_blank","noopener");
+};
+$("shareimg").onclick=()=>{
+  const msgs=collectChat();if(!msgs.length)return;
+  const s=st(),W=1080,pad=48,bw=720;
+  const cv=document.createElement("canvas"),ctx=cv.getContext("2d");
+  ctx.font="34px sans-serif";
+  const wrap=(txt)=>{const words=[];let line="";for(const ch of txt){if(ctx.measureText(line+ch).width>bw-48){words.push(line);line=ch;}else line+=ch;}if(line)words.push(line);return words;};
+  const items=msgs.map(m=>({me:m.me,lines:wrap(m.text)}));
+  let H=150;items.forEach(it=>{H+=it.lines.length*44+44;});H+=90;
+  cv.width=W;cv.height=H;
+  ctx.fillStyle="#f6f3ee";ctx.fillRect(0,0,W,H);
+  ctx.fillStyle="#222";ctx.font="bold 40px sans-serif";ctx.fillText(s.title,pad,80);
+  let y=130;
+  items.forEach(it=>{
+    const bh=it.lines.length*44+28,x=it.me?W-pad-bw:pad;
+    ctx.fillStyle=it.me?"#7c5cff":"#ffffff";
+    ctx.beginPath();ctx.roundRect(x,y,bw,bh,22);ctx.fill();
+    ctx.fillStyle=it.me?"#fff":"#222";ctx.font="34px sans-serif";
+    it.lines.forEach((ln,i)=>ctx.fillText(ln,x+24,y+52+i*44));
+    y+=bh+16;
+  });
+  ctx.fillStyle="#888";ctx.font="28px sans-serif";ctx.fillText(s.footer+" "+location.host,pad,H-36);
+  const a=document.createElement("a");a.download="chat-share.png";a.href=cv.toDataURL("image/png");a.click();
+};
+function applyShareLang(){$("sharebtn").innerHTML="𝕏 "+st().shareX;}
+applyShareLang();
+$("langsel").addEventListener("change",applyShareLang);
 </script>
 </body>
 </html>
