@@ -445,10 +445,9 @@ function setupPeer(){
   try{
   teardownPeer();
   pc=new RTCPeerConnection({iceServers});
-  sysMsg("RTC setup initiator="+isInitiator);
   pendingIce=[];
   pc.onicecandidate=(e)=>{if(e.candidate){rtcSend({kind:"ice",candidate:e.candidate});}};
-  pc.oniceconnectionstatechange=()=>{sysMsg("ICE: "+pc.iceConnectionState);};
+  pc.oniceconnectionstatechange=()=>{};
   pc.onconnectionstatechange=()=>{
     if(pc.connectionState==="connected"&&!p2pReady){p2pReady=true;sysMsg(rt().p2pReady);setRtcButtons();}
     if(pc.connectionState==="failed"){sysMsg(rt().p2pFail);if(isInitiator){pc.createOffer({iceRestart:true}).then(o=>pc.setLocalDescription(o)).then(()=>rtcSend({kind:"offer",sdp:pc.localDescription})).catch(()=>{});}}
@@ -456,21 +455,20 @@ function setupPeer(){
   pc.ontrack=(e)=>{const v=$("remotevideo");if(v.srcObject!==e.streams[0])v.srcObject=e.streams[0];};
   if(isInitiator){dc=pc.createDataChannel("files");wireDc(dc);makeOffer();}
   else{pc.ondatachannel=(e)=>{dc=e.channel;wireDc(dc);};}
-  }catch(e){sysMsg("RTC setup error: "+e.message);}
+  }catch(e){}
 }
-async function makeOffer(){try{const o=await pc.createOffer();await pc.setLocalDescription(o);rtcSend({kind:"offer",sdp:pc.localDescription});sysMsg("RTC offer sent");}catch(e){sysMsg("RTC offer error: "+e.message);}}
+async function makeOffer(){try{const o=await pc.createOffer();await pc.setLocalDescription(o);rtcSend({kind:"offer",sdp:pc.localDescription});}catch(e){}}
 async function handleRtc(d){
-  sysMsg("RTC recv "+(d&&d.kind));
-  if(!pc){sysMsg("RTC recv but no pc");return;}
+  if(!pc)return;
   try{
-    if(d.kind==="offer"){await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];const a=await pc.createAnswer();await pc.setLocalDescription(a);rtcSend({kind:"answer",sdp:pc.localDescription});sysMsg("RTC answer sent");}
+    if(d.kind==="offer"){await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];const a=await pc.createAnswer();await pc.setLocalDescription(a);rtcSend({kind:"answer",sdp:pc.localDescription});}
     else if(d.kind==="answer"){await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];}
     else if(d.kind==="ice"){if(pc.remoteDescription)await pc.addIceCandidate(d.candidate);else pendingIce.push(d.candidate);}
     else if(d.kind==="call-req"){$("callbartext").textContent=rt().incomingCall;$("callbar").classList.remove("hidden");}
     else if(d.kind==="call-accept"){sysMsg(rt().calling);await startLocalMedia();await makeOffer();}
     else if(d.kind==="call-decline"){sysMsg(rt().callDeclined);endCall(false);}
     else if(d.kind==="call-end"){sysMsg(rt().callEnded);endCall(false);}
-  }catch(e){sysMsg("RTC handle error: "+e.message);}
+  }catch(e){}
 }
 function wireDc(ch){
   ch.binaryType="arraybuffer";
