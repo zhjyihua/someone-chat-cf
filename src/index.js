@@ -333,6 +333,29 @@ export default {
     const url = new URL(request.url);
     if (url.pathname === '/healthz') return new Response('ok', { headers: { 'Content-Type': 'text/plain' } });
 
+    if (url.pathname === '/turn-creds') {
+      // Short-lived Cloudflare TURN credentials so P2P works through strict NATs.
+      // Requires Worker secrets TURN_KEY_ID and TURN_API_TOKEN (set by the operator).
+      if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) {
+        return Response.json({ iceServers: [] }, { headers: { 'Cache-Control': 'no-store' } });
+      }
+      try {
+        const r = await fetch(
+          'https://rtc.live.cloudflare.com/v1/turn/keys/' + env.TURN_KEY_ID + '/credentials/generate',
+          {
+            method: 'POST',
+            headers: { Authorization: 'Bearer ' + env.TURN_API_TOKEN, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ ttl: 3600 }),
+          }
+        );
+        if (!r.ok) return Response.json({ iceServers: [] }, { headers: { 'Cache-Control': 'no-store' } });
+        const j = await r.json();
+        return Response.json({ iceServers: j.iceServers || [] }, { headers: { 'Cache-Control': 'no-store' } });
+      } catch (e) {
+        return Response.json({ iceServers: [] }, { headers: { 'Cache-Control': 'no-store' } });
+      }
+    }
+
     if (url.pathname === '/admin/reports' || url.pathname === '/admin/ban') {
       if (!env.ADMIN_TOKEN) return new Response('admin disabled', { status: 404 });
       if (!adminOk(request, env)) return new Response('unauthorized', { status: 401 });
