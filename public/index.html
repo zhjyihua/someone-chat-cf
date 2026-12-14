@@ -420,14 +420,17 @@ function fmtSize(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed
 function rtcSend(data){sendWs({type:"rtc",data});}
 function fileCard(html){const d=document.createElement("div");d.className="filecard";d.innerHTML=html;log.appendChild(d);log.scrollTop=log.scrollHeight;return d;}
 function setRtcButtons(){const on=chatting&&p2pReady;$("filebtn").disabled=!on;$("videobtn").disabled=!on||inCall;}
+let iceServers=[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun1.l.google.com:19302"}];
+fetch("/turn-creds").then(r=>r.json()).then(j=>{if(j.iceServers&&j.iceServers.length)iceServers=iceServers.concat(j.iceServers);}).catch(()=>{});
 function setupPeer(){
   teardownPeer();
-  pc=new RTCPeerConnection({iceServers:[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun1.l.google.com:19302"}]});
+  pc=new RTCPeerConnection({iceServers});
   pendingIce=[];
   pc.onicecandidate=(e)=>{if(e.candidate)rtcSend({kind:"ice",candidate:e.candidate});};
+  pc.oniceconnectionstatechange=()=>{sysMsg("ICE: "+pc.iceConnectionState);};
   pc.onconnectionstatechange=()=>{
     if(pc.connectionState==="connected"&&!p2pReady){p2pReady=true;sysMsg(rt().p2pReady);setRtcButtons();}
-    if(pc.connectionState==="failed"){sysMsg(rt().p2pFail);}
+    if(pc.connectionState==="failed"){sysMsg(rt().p2pFail);if(isInitiator){pc.createOffer({iceRestart:true}).then(o=>pc.setLocalDescription(o)).then(()=>rtcSend({kind:"offer",sdp:pc.localDescription})).catch(()=>{});}}
   };
   pc.ontrack=(e)=>{const v=$("remotevideo");if(v.srcObject!==e.streams[0])v.srcObject=e.streams[0];};
   if(isInitiator){dc=pc.createDataChannel("files");wireDc(dc);makeOffer();}
