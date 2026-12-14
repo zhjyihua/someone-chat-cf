@@ -119,8 +119,8 @@ export class Lobby {
     const roomId = crypto.randomUUID();
     this.setAtt(wsA, { state: 'chatting', partnerSession: b.sessionId, roomId });
     this.setAtt(wsB, { state: 'chatting', partnerSession: a.sessionId, roomId });
-    send(wsA, { type: 'matched', partner: b.profile, partnerLang: b.lang, crossLang });
-    send(wsB, { type: 'matched', partner: a.profile, partnerLang: a.lang, crossLang });
+    send(wsA, { type: 'matched', partner: b.profile, partnerLang: b.lang, crossLang, initiator: true });
+    send(wsB, { type: 'matched', partner: a.profile, partnerLang: a.lang, crossLang, initiator: false });
   }
 
   tryMatch(ws) {
@@ -269,6 +269,24 @@ export class Lobby {
       if (!c.partnerSession) return;
       const partner = this.bySession(c.partnerSession);
       if (partner) send(partner, { type: 'typing' });
+      return;
+    }
+    if (m.type === 'rtc') {
+      // WebRTC signaling relay: SDP / ICE / call-control messages only.
+      // Media and files travel peer-to-peer and never touch this server.
+      if (!c.partnerSession) return;
+      const partner = this.bySession(c.partnerSession);
+      if (!partner) return;
+      const data = m.data;
+      if (!data || typeof data.kind !== 'string') return;
+      const size = JSON.stringify(data).length;
+      if (size > 32768) return;
+      const now = Date.now();
+      const times = (c.rtcTimes || []).filter((t) => now - t < 60000);
+      if (times.length >= 120) return;
+      times.push(now);
+      this.setAtt(ws, { rtcTimes: times });
+      send(partner, { type: 'rtc', data });
       return;
     }
     if (m.type === 'next') {
