@@ -543,11 +543,34 @@ export class Lobby {
       if (partner) send(partner, { type: 'typing' });
       return;
     }
-    if (m.type === 'img' || m.type === 'image' || m.type === 'file' || m.type === 'media') {
-      // This protocol has no server-relayed media types (images are P2P over
-      // the data channel, whose signaling is blocked above when
-      // mediaDisabled). Refuse such types outright so a crafted client
-      // cannot smuggle media through the text path.
+    if (m.type === 'img') {
+      // Server-relayed image fallback (used when the P2P data channel is not
+      // open). Chunks are relayed in memory only, never stored. Blocked in
+      // mediaDisabled rooms exactly like rtc signaling.
+      if (c.mediaDisabled) return;
+      if (!c.partnerSession) return;
+      const partner = this.bySession(c.partnerSession);
+      if (!partner) return;
+      const { id, name, mime, size, seq, total, data } = m;
+      if (typeof id !== 'string' || !id || id.length > 64) return;
+      if (typeof mime !== 'string' || !mime.startsWith('image/')) return;
+      if (!Number.isInteger(size) || size <= 0 || size > 8 * 1024 * 1024) return;
+      if (!Number.isInteger(seq) || !Number.isInteger(total) || total <= 0 || total > 512 || seq < 0 || seq >= total) return;
+      if (typeof data !== 'string' || data.length > 70000) return;
+      const now = Date.now();
+      const times = (c.imgChunkTimes || []).filter((t) => now - t < 60000);
+      if (times.length >= 900) return;
+      times.push(now);
+      const ids = new Set(c.imgIds || []);
+      if (!ids.has(id)) {
+        if (ids.size >= 100) return;
+        ids.add(id);
+      }
+      this.setAtt(ws, { imgChunkTimes: times, imgIds: [...ids] });
+      send(partner, { type: 'img', id, name: String(name || 'image').slice(0, 120), mime, size, seq, total, data });
+      return;
+    }
+    if (m.type === 'image' || m.type === 'file' || m.type === 'media') {
       return;
     }
     if (m.type === 'rtc') {
