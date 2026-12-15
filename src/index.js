@@ -181,8 +181,9 @@ export class Lobby {
       initiator: false, profile: b.profile, lang: b.lang, ip: b.ip, blocked: b.blocked || [], blockedClients: b.blockedClients || [],
       resumeToken: tokenB, mediaDisabled, disconnectedAt: 0,
     });
-    send(wsA, { type: 'matched', partner: b.profile, partnerLang: b.lang, crossLang, initiator: true, roomId, resumeToken: tokenA, mediaDisabled });
-    send(wsB, { type: 'matched', partner: a.profile, partnerLang: a.lang, crossLang, initiator: false, roomId, resumeToken: tokenB, mediaDisabled });
+    const turnTicket = mediaDisabled ? '' : await makeTurnTicket(this.env, roomId);
+    send(wsA, { type: 'matched', partner: b.profile, partnerLang: b.lang, crossLang, initiator: true, roomId, resumeToken: tokenA, mediaDisabled, turnTicket });
+    send(wsB, { type: 'matched', partner: a.profile, partnerLang: a.lang, crossLang, initiator: false, roomId, resumeToken: tokenB, mediaDisabled, turnTicket });
   }
 
   async nextRestrictedUntil(ip) {
@@ -348,12 +349,13 @@ export class Lobby {
       reactions: Object.fromEntries(Object.entries(h.reactions || {}).map(([e, who]) => [e, who.length])),
       myReactions: Object.entries(h.reactions || {}).filter(([, who]) => who.includes(s.sessionId)).map(([e]) => e),
     }));
+    const turnTicket = s.mediaDisabled ? '' : await makeTurnTicket(this.env, roomId);
     send(ws, {
       type: 'resumed', roomId, initiator: !!s.initiator, mediaDisabled: !!s.mediaDisabled,
       partner: p ? p.profile : { nickname: '', age: '', gender: '' },
-      partnerLang: p ? p.lang : s.lang, partnerPresent: !!partner, history,
+      partnerLang: p ? p.lang : s.lang, partnerPresent: !!partner, history, turnTicket,
     });
-    if (partner) send(partner, { type: 'partner_back' });
+    if (partner) send(partner, { type: 'partner_back', turnTicket });
   }
 
   async handleReport(ws) {
@@ -654,31 +656,119 @@ function noteAdminFailure(ip) {
   }
 }
 
+// ---------- TURN credential tickets (M4 fix) ----------
+// /turn-creds must not mint relay credentials for anonymous callers: once
+// TURN is enabled an open endpoint becomes a free public relay billed to
+// this account. The Lobby issues a short-lived HMAC ticket over the matched
+// WebSocket; only a valid ticket can exchange for TURN credentials.
+const TURN_TICKET_TTL_MS = 10 * 60 * 1000;
+function b64url(bytes) {
+  let s = ''; const b = new Uint8Array(bytes);
+  for (let i = 0; i < b.length; i++) s += String.fromCharCode(b[i]);
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(str) {
+  const s = str.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = s.length % 4 ? '='.repeat(4 - (s.length % 4)) : '';
+  const bin = atob(s + pad); const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+async function turnHmacKey(env) {
+  const secret = env.TURN_API_TOKEN || env.METERED_API_KEY || env.ADMIN_TOKEN || 'someonechat-local-dev-turn-key';
+  return crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);
+}
+async function makeTurnTicket(env, roomId) {
+  const payload = roomId + '.' + (Date.now() + TURN_TICKET_TTL_MS);
+  const key = await turnHmacKey(env);
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  return b64url(new TextEncoder().encode(payload)) + '.' + b64url(sig);
+}
+async function verifyTurnTicket(env, ticket) {
+  try {
+    if (!ticket || typeof ticket !== 'string' || ticket.length > 512) return false;
+    const parts = ticket.split('.'); if (parts.length !== 2) return false;
+    const payload = new TextDecoder().decode(b64urlDecode(parts[0]));
+    const dot = payload.lastIndexOf('.'); if (dot < 1) return false;
+    const exp = Number(payload.slice(dot + 1));
+    if (!Number.isFinite(exp) || Date.now() > exp) return false;
+    const key = await turnHmacKey(env);
+    return await crypto.subtle.verify('HMAC', key, b64urlDecode(parts[1]), new TextEncoder().encode(payload));
+  } catch (e) { return false; }
+}
+const turnHits = new Map(); // ip -> [timestamps], best-effort per-isolate throttle
+function turnRateLimited(ip) {
+  const now = Date.now();
+  const arr = (turnHits.get(ip) || []).filter((t) => now - t < 60000);
+  arr.push(now); turnHits.set(ip, arr);
+  if (turnHits.size > 10000) {
+    for (const [k, v] of turnHits) if (!v.some((t) => now - t < 60000)) turnHits.delete(k);
+  }
+  return arr.length > 10;
+}
+let turnCache = { at: 0, iceServers: [], provider: '' };
+
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (url.pathname === '/healthz') return new Response('ok', { headers: { 'Content-Type': 'text/plain' } });
 
     if (url.pathname === '/turn-creds') {
-      // Short-lived Cloudflare TURN credentials so P2P works through strict NATs.
-      // Requires Worker secrets TURN_KEY_ID and TURN_API_TOKEN (set by the operator).
-      if (!env.TURN_KEY_ID || !env.TURN_API_TOKEN) {
-        return Response.json({ iceServers: [] }, { headers: { 'Cache-Control': 'no-store' } });
+      // Short-lived TURN credentials so P2P works through strict NATs.
+      // Two providers, operator-configured via Worker secrets:
+      //  - Metered Open Relay (free account, 20 GB/mo): METERED_APP (the app
+      //    subdomain, e.g. "someonechat") + METERED_API_KEY. Preferred when set.
+      //  - Cloudflare TURN: TURN_KEY_ID + TURN_API_TOKEN.
+      // Either way a valid Lobby-issued ticket is required (see makeTurnTicket),
+      // so anonymous callers cannot mint relay credentials billed to the operator.
+      const noStore = { 'Cache-Control': 'no-store' };
+      const meteredApp = typeof env.METERED_APP === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/i.test(env.METERED_APP) ? env.METERED_APP : '';
+      const hasMetered = !!(meteredApp && env.METERED_API_KEY);
+      const hasCfTurn = !!(env.TURN_KEY_ID && env.TURN_API_TOKEN);
+      if (!hasMetered && !hasCfTurn) {
+        return Response.json({ iceServers: [] }, { headers: noStore });
+      }
+      const ip = request.headers.get('cf-connecting-ip') ||
+        (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() || 'unknown';
+      if (turnRateLimited(ip)) return Response.json({ iceServers: [] }, { status: 429, headers: noStore });
+      const ticket = url.searchParams.get('t') || request.headers.get('x-turn-ticket') || '';
+      if (!(await verifyTurnTicket(env, ticket))) {
+        return Response.json({ iceServers: [] }, { status: 401, headers: noStore });
+      }
+      const provider = hasMetered ? 'metered:' + meteredApp : 'cloudflare';
+      if (Date.now() - turnCache.at < 5 * 60 * 1000 && turnCache.iceServers.length && turnCache.provider === provider) {
+        return Response.json({ iceServers: turnCache.iceServers }, { headers: noStore });
       }
       try {
-        const r = await fetch(
-          'https://rtc.live.cloudflare.com/v1/turn/keys/' + env.TURN_KEY_ID + '/credentials/generate',
-          {
-            method: 'POST',
-            headers: { Authorization: 'Bearer ' + env.TURN_API_TOKEN, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ttl: 3600 }),
-          }
-        );
-        if (!r.ok) return Response.json({ iceServers: [] }, { headers: { 'Cache-Control': 'no-store' } });
-        const j = await r.json();
-        return Response.json({ iceServers: j.iceServers || [] }, { headers: { 'Cache-Control': 'no-store' } });
+        let iceServers = [];
+        if (hasMetered) {
+          // Metered returns the iceServers array directly, geo-routed to the
+          // nearest relay. The API key stays server-side; clients only ever
+          // receive the short-lived TURN username/credential pairs.
+          const r = await fetch(
+            'https://' + meteredApp + '.metered.live/api/v1/turn/credentials?apiKey=' + encodeURIComponent(env.METERED_API_KEY)
+          );
+          if (!r.ok) return Response.json({ iceServers: [] }, { headers: noStore });
+          const j = await r.json();
+          const list = Array.isArray(j) ? j : (j.iceServers || []);
+          iceServers = list.filter((s) => s && s.urls);
+        } else {
+          const r = await fetch(
+            'https://rtc.live.cloudflare.com/v1/turn/keys/' + env.TURN_KEY_ID + '/credentials/generate',
+            {
+              method: 'POST',
+              headers: { Authorization: 'Bearer ' + env.TURN_API_TOKEN, 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ttl: 600 }),
+            }
+          );
+          if (!r.ok) return Response.json({ iceServers: [] }, { headers: noStore });
+          const j = await r.json();
+          iceServers = j.iceServers || [];
+        }
+        if (iceServers.length) turnCache = { at: Date.now(), iceServers, provider };
+        return Response.json({ iceServers }, { headers: noStore });
       } catch (e) {
-        return Response.json({ iceServers: [] }, { headers: { 'Cache-Control': 'no-store' } });
+        return Response.json({ iceServers: [] }, { headers: noStore });
       }
     }
 
