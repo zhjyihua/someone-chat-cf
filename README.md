@@ -3,12 +3,38 @@
 Anonymous random 1-on-1 text chat with real-person matching. No registration.
 Languages: English / 日本語 / 한국어 / 中文.
 
+**Live demo:** https://someonechat.hu-chat.workers.dev
+
 Runs on Cloudflare Workers + Durable Objects (free tier, no card):
 
 - `src/index.js` — Worker + `Lobby` Durable Object (matching queue, relay, typing,
   report/ban; reports and bans persist in DO storage)
-- `public/index.html` — the whole front end (4 languages, 9 themes)
+- `public/index.html` — the whole front end (4 languages, 18 themes)
 - `wrangler.toml` — Worker config (assets + Durable Object binding)
+
+## Features
+
+- Real-person random matching (no bots), text-only chat
+- Nickname + age profile, 4 UI languages (EN / 日本語 / 한국어 / 中文）, 18 themes
+- Emoji reactions, quote replies, typing indicator, next / end chat
+- Refresh-resume: reconnecting keeps your place in the queue or chat
+- Moderation: report, block, IP bans (see Safety)
+- Share to X (text), add-to-home-screen prompt (PWA-friendly)
+- Messages are relayed in memory only and never stored (except report snapshots)
+
+## Local development
+
+```sh
+npm install
+npx wrangler dev
+```
+
+Create a `.dev.vars` file with `ADMIN_TOKEN=<your-local-token>` if you want to
+test the moderation endpoints locally. Never commit `.dev.vars`.
+
+## License
+
+MIT
 
 ## Deploy
 
