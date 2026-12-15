@@ -761,11 +761,24 @@ function fmtSize(n){if(n<1024)return n+" B";if(n<1048576)return (n/1024).toFixed
 function rtcSend(data){sendWs({type:"rtc",data});}
 function fileCard(html){const d=document.createElement("div");d.className="filecard";d.innerHTML=html;log.appendChild(d);log.scrollTop=log.scrollHeight;return d;}
 let mediaDisabledNow=false, callMode="video", pendingCallMode="video", callTimerInt=null, callStartedAt=0;
+/* Call state machine (H2 fix). Local media may only start with local consent:
+ *   idle     -- startCall() ------------------> outgoing
+ *   outgoing -- call-accept received --------> in-call (startLocalMedia + offer)
+ *   outgoing -- call-decline / call-end -----> idle
+ *   idle     -- call-req received -----------> incoming (ring bar shown)
+ *   incoming -- Accept clicked --------------> in-call (startLocalMedia, then call-accept sent)
+ *   incoming -- Decline clicked -------------> idle (call-decline sent)
+ *   in-call  -- hangup / call-end / teardown -> idle
+ * An unsolicited call-accept (state != outgoing) is ignored, so a peer cannot
+ * switch on this device's camera/mic. Media-bearing offers/answers are only
+ * processed in in-call; data-channel-only offers (initial file-channel
+ * negotiation, ICE restarts without active media) are always processed. */
+let callState="idle"; // idle | outgoing | incoming | in-call
 let imgSentTimes=[], imgSentCount=0, imgRecvCount=0;
 function setRtcButtons(){
   const on=chatting&&p2pReady&&!mediaDisabledNow&&!partnerAway;
   $("filebtn").disabled=!on;$("imgbtn").disabled=!on;
-  $("videobtn").disabled=!on||inCall;$("voicebtn").disabled=!on||inCall;
+  $("videobtn").disabled=!on||callState!=="idle";$("voicebtn").disabled=!on||callState!=="idle";
 }
 function startCallTimer(){
   callStartedAt=Date.now();
@@ -789,22 +802,63 @@ function setupPeer(){
     if(pc.connectionState==="connected"&&!p2pReady){p2pReady=true;sysMsg(rt().p2pReady);setRtcButtons();}
     if(pc.connectionState==="failed"){sysMsg(rt().p2pFail);if(isInitiator){pc.createOffer({iceRestart:true}).then(o=>pc.setLocalDescription(o)).then(()=>rtcSend({kind:"offer",sdp:pc.localDescription})).catch(()=>{});}}
   };
-  pc.ontrack=(e)=>{const v=$("remotevideo");if(v.srcObject!==e.streams[0])v.srcObject=e.streams[0];};
+  pc.ontrack=(e)=>{if(callState!=="in-call")return;const v=$("remotevideo");if(v.srcObject!==e.streams[0])v.srcObject=e.streams[0];};
   if(isInitiator){dc=pc.createDataChannel("files");wireDc(dc);makeOffer();}
   else{pc.ondatachannel=(e)=>{dc=e.channel;wireDc(dc);};}
   }catch(e){}
 }
 async function makeOffer(){try{const o=await pc.createOffer();await pc.setLocalDescription(o);rtcSend({kind:"offer",sdp:pc.localDescription});}catch(e){}}
+// True when an SDP carries an active audio/video m-line (sendrecv/sendonly/
+// recvonly, non-zero port, not inactive). Data-channel-only SDP (the initial
+// file-channel offer/answer, or an ICE restart after a call ended and its
+// tracks were removed) returns false and stays on the always-allowed path.
+function sdpHasActiveMedia(sdp){
+  if(!sdp||typeof sdp!=="string")return false;
+  const sections=sdp.split(/\r?\nm=/);
+  for(let i=1;i<sections.length;i++){
+    const sec=sections[i];
+    if(!/^(audio|video)\b/.test(sec))continue;
+    if(parseInt(sec.split(/\s+/)[1],10)===0)continue;
+    if(/a=inactive/.test(sec))continue;
+    return true; // no explicit direction attribute means sendrecv
+  }
+  return false;
+}
 async function handleRtc(d){
   if(!pc)return;
   try{
-    if(d.kind==="offer"){await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];const a=await pc.createAnswer();await pc.setLocalDescription(a);rtcSend({kind:"answer",sdp:pc.localDescription});}
-    else if(d.kind==="answer"){await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];}
+    if(d.kind==="offer"){
+      // Media renegotiation requires local consent (accepted incoming call or
+      // already in a call); ignore media offers in any other state.
+      if(sdpHasActiveMedia(d.sdp&&d.sdp.sdp)&&callState!=="in-call")return;
+      await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];const a=await pc.createAnswer();await pc.setLocalDescription(a);rtcSend({kind:"answer",sdp:pc.localDescription});
+    }
+    else if(d.kind==="answer"){
+      if(sdpHasActiveMedia(d.sdp&&d.sdp.sdp)&&callState!=="in-call")return;
+      await pc.setRemoteDescription(d.sdp);for(const c of pendingIce)await pc.addIceCandidate(c);pendingIce=[];
+    }
     else if(d.kind==="ice"){if(pc.remoteDescription)await pc.addIceCandidate(d.candidate);else pendingIce.push(d.candidate);}
-    else if(d.kind==="call-req"){pendingCallMode=d.mode==="voice"?"voice":"video";$("callbartext").textContent=pendingCallMode==="voice"?pt().incomingVoice:pt().incomingVideo;$("callbar").classList.remove("hidden");}
-    else if(d.kind==="call-accept"){sysMsg(rt().calling);callMode=d.mode==="voice"?"voice":"video";await startLocalMedia(callMode==="voice");await makeOffer();}
-    else if(d.kind==="call-decline"){sysMsg(rt().callDeclined);endCall(false);}
-    else if(d.kind==="call-end"){sysMsg(rt().callEnded);endCall(false);}
+    else if(d.kind==="call-req"){
+      if(callState==="idle"){callState="incoming";pendingCallMode=d.mode==="voice"?"voice":"video";$("callbartext").textContent=pendingCallMode==="voice"?pt().incomingVoice:pt().incomingVideo;$("callbar").classList.remove("hidden");setRtcButtons();}
+      else if(callState==="outgoing"||callState==="in-call"){rtcSend({kind:"call-decline"});}
+      // already ringing (incoming): ignore duplicates
+    }
+    else if(d.kind==="call-accept"){
+      // Only meaningful as the answer to our own call-req. Anything else is
+      // unsolicited and must never start local media.
+      if(callState!=="outgoing")return;
+      sysMsg(rt().calling);callMode=d.mode==="voice"?"voice":"video";
+      if(await startLocalMedia(callMode==="voice"))await makeOffer();
+      else{callState="idle";rtcSend({kind:"call-end"});setRtcButtons();}
+    }
+    else if(d.kind==="call-decline"){
+      if(callState!=="outgoing")return;
+      sysMsg(rt().callDeclined);endCall(false);
+    }
+    else if(d.kind==="call-end"){
+      if(callState==="idle")return;
+      sysMsg(rt().callEnded);endCall(false);
+    }
   }catch(e){}
 }
 function wireDc(ch){
@@ -920,12 +974,12 @@ function finishIncoming(){
   let preview="";
   if(inFile.mime.startsWith("image/"))preview=`<img src="${url}" alt="">`;
   else if(inFile.mime.startsWith("video/"))preview=`<video src="${url}" controls></video>`;
-  inFile.card.innerHTML=`<div class="fn">📎 ${escapeHtml(inFile.name)}</div><div class="fmeta">${fmtSize(inFile.size)} · ${rt().peerSent(inFile.name)}</div>${preview}<div class="fbtns"><a class="hbtn" href="${url}" download="${escapeHtml(inFile.name)}">${rt().download}</a></div>`;
+  inFile.card.innerHTML=`<div class="fn">📎 ${escapeHtml(inFile.name)}</div><div class="fmeta">${fmtSize(inFile.size)} · ${escapeHtml(rt().peerSent(inFile.name))}</div>${preview}<div class="fbtns"><a class="hbtn" href="${url}" download="${escapeHtml(inFile.name)}">${rt().download}</a></div>`;
   inFile=null;
 }
 // ---- voice & video calls ----
 async function startLocalMedia(audioOnly){
-  if(localStream)return true;
+  if(localStream){callState="in-call";inCall=true;return true;}
   try{localStream=await navigator.mediaDevices.getUserMedia({video:!audioOnly,audio:true});}
   catch(e){warnMsg(rt().camDenied);return false;}
   $("localvideo").srcObject=localStream;
@@ -936,7 +990,7 @@ async function startLocalMedia(audioOnly){
   $("localvideo").style.display=audioOnly?"none":"";
   $("cambtn").style.display=audioOnly?"none":"";
   $("voicestatetext").textContent=pt().voiceCall;
-  inCall=true;setRtcButtons();startCallTimer();
+  inCall=true;callState="in-call";setRtcButtons();startCallTimer();
   return true;
 }
 function endCall(notify){
@@ -946,22 +1000,26 @@ function endCall(notify){
   $("remotevideo").srcObject=null;$("localvideo").srcObject=null;
   $("videobox").classList.add("hidden");$("callbar").classList.add("hidden");$("voiceoverlay").classList.add("hidden");
   stopCallTimer();
-  inCall=false;setRtcButtons();
+  inCall=false;callState="idle";setRtcButtons();
 }
 function startCall(mode){
   if(!p2pReady||inCall||mediaDisabledNow)return;
-  callMode=mode;
+  if(callState!=="idle")return;
+  callMode=mode;callState="outgoing";setRtcButtons();
   sysMsg(rt().calling);rtcSend({kind:"call-req",mode});
 }
 $("videobtn").onclick=()=>startCall("video");
 $("voicebtn").onclick=()=>startCall("voice");
 $("callaccept").onclick=async()=>{
+  if(callState!=="incoming")return;
   $("callbar").classList.add("hidden");
   callMode=pendingCallMode;
+  // startLocalMedia flips callState to in-call on success, which is what
+  // authorizes the caller's media offer that follows our call-accept.
   if(await startLocalMedia(callMode==="voice"))rtcSend({kind:"call-accept",mode:callMode});
-  else rtcSend({kind:"call-decline"});
+  else{callState="idle";rtcSend({kind:"call-decline"});setRtcButtons();}
 };
-$("calldecline").onclick=()=>{$("callbar").classList.add("hidden");rtcSend({kind:"call-decline"});};
+$("calldecline").onclick=()=>{if(callState!=="incoming")return;callState="idle";$("callbar").classList.add("hidden");rtcSend({kind:"call-decline"});setRtcButtons();};
 $("hangupbtn").onclick=()=>{sysMsg(rt().callEnded);endCall(true);};
 $("mutebtn").onclick=()=>{if(localStream)localStream.getAudioTracks().forEach(tr=>tr.enabled=!tr.enabled);};
 $("cambtn").onclick=()=>{if(localStream)localStream.getVideoTracks().forEach(tr=>tr.enabled=!tr.enabled);};
