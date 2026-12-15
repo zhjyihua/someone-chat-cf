@@ -730,6 +730,7 @@ function turnRateLimited(ip) {
   return arr.length > 10;
 }
 let turnCache = { at: 0, iceServers: [], provider: '' };
+const turnixCache = new Map(); // ip -> { at, iceServers }, 60s TTL
 
 export default {
   async fetch(request, env) {
@@ -738,17 +739,21 @@ export default {
 
     if (url.pathname === '/turn-creds') {
       // Short-lived TURN credentials so P2P works through strict NATs.
-      // Two providers, operator-configured via Worker secrets:
+      // Providers, operator-configured via Worker secrets (first match wins):
       //  - Metered Open Relay (free account, 20 GB/mo): METERED_APP (the app
-      //    subdomain, e.g. "someonechat") + METERED_API_KEY. Preferred when set.
+      //    subdomain, e.g. "someonechat") + METERED_API_KEY.
+      //  - Turnix (free plan, 10 GB/mo): TURNIX_TOKEN (project API token).
+      //    Credentials are minted per request and geo-selected by client IP,
+      //    so they are cached per IP briefly, never globally.
       //  - Cloudflare TURN: TURN_KEY_ID + TURN_API_TOKEN.
       // Either way a valid Lobby-issued ticket is required (see makeTurnTicket),
       // so anonymous callers cannot mint relay credentials billed to the operator.
       const noStore = { 'Cache-Control': 'no-store' };
       const meteredApp = typeof env.METERED_APP === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/i.test(env.METERED_APP) ? env.METERED_APP : '';
       const hasMetered = !!(meteredApp && env.METERED_API_KEY);
+      const hasTurnix = !!env.TURNIX_TOKEN;
       const hasCfTurn = !!(env.TURN_KEY_ID && env.TURN_API_TOKEN);
-      if (!hasMetered && !hasCfTurn) {
+      if (!hasMetered && !hasTurnix && !hasCfTurn) {
         return Response.json({ iceServers: [] }, { headers: noStore });
       }
       const ip = request.headers.get('cf-connecting-ip') ||
@@ -758,8 +763,13 @@ export default {
       if (!(await verifyTurnTicket(env, ticket))) {
         return Response.json({ iceServers: [] }, { status: 401, headers: noStore });
       }
-      const provider = hasMetered ? 'metered:' + meteredApp : 'cloudflare';
-      if (Date.now() - turnCache.at < 5 * 60 * 1000 && turnCache.iceServers.length && turnCache.provider === provider) {
+      const provider = hasMetered ? 'metered:' + meteredApp : (hasTurnix ? 'turnix' : 'cloudflare');
+      if (provider === 'turnix') {
+        const hit = turnixCache.get(ip);
+        if (hit && Date.now() - hit.at < 60 * 1000 && hit.iceServers.length) {
+          return Response.json({ iceServers: hit.iceServers }, { headers: noStore });
+        }
+      } else if (Date.now() - turnCache.at < 5 * 60 * 1000 && turnCache.iceServers.length && turnCache.provider === provider) {
         return Response.json({ iceServers: turnCache.iceServers }, { headers: noStore });
       }
       try {
@@ -771,6 +781,17 @@ export default {
           const r = await fetch(
             'https://' + meteredApp + '.metered.live/api/v1/turn/credentials?apiKey=' + encodeURIComponent(env.METERED_API_KEY)
           );
+          if (!r.ok) return Response.json({ iceServers: [] }, { headers: noStore });
+          const j = await r.json();
+          const list = Array.isArray(j) ? j : (j.iceServers || []);
+          iceServers = list.filter((s) => s && s.urls);
+        } else if (hasTurnix) {
+          // Turnix mints per-request credentials and picks the nearest relay
+          // from X-TURN-CLIENT-IP; without it the node would be chosen by
+          // this Worker's egress location, wrong for the actual caller.
+          const headers = { Authorization: 'Bearer ' + env.TURNIX_TOKEN };
+          if (ip && ip !== 'unknown') headers['X-TURN-CLIENT-IP'] = ip;
+          const r = await fetch('https://turnix.io/api/v1/credentials/ice', { method: 'POST', headers });
           if (!r.ok) return Response.json({ iceServers: [] }, { headers: noStore });
           const j = await r.json();
           const list = Array.isArray(j) ? j : (j.iceServers || []);
@@ -788,7 +809,14 @@ export default {
           const j = await r.json();
           iceServers = j.iceServers || [];
         }
-        if (iceServers.length) turnCache = { at: Date.now(), iceServers, provider };
+        if (iceServers.length) {
+          if (provider === 'turnix') {
+            if (turnixCache.size > 512) turnixCache.clear();
+            turnixCache.set(ip, { at: Date.now(), iceServers });
+          } else {
+            turnCache = { at: Date.now(), iceServers, provider };
+          }
+        }
         return Response.json({ iceServers }, { headers: noStore });
       } catch (e) {
         return Response.json({ iceServers: [] }, { headers: noStore });
