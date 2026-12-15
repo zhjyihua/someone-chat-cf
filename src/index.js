@@ -544,57 +544,14 @@ export class Lobby {
       return;
     }
     if (m.type === 'img') {
-      // Server-relayed image fallback (used when the P2P data channel is not
-      // open). Chunks are relayed in memory only, never stored. Blocked in
-      // mediaDisabled rooms exactly like rtc signaling.
-      if (c.mediaDisabled) return;
-      if (!c.partnerSession) return;
-      const partner = this.bySession(c.partnerSession);
-      if (!partner) return;
-      const { id, name, mime, size, seq, total, data } = m;
-      if (typeof id !== 'string' || !id || id.length > 64) return;
-      if (typeof mime !== 'string' || !mime.startsWith('image/')) return;
-      if (!Number.isInteger(size) || size <= 0 || size > 8 * 1024 * 1024) return;
-      if (!Number.isInteger(seq) || !Number.isInteger(total) || total <= 0 || total > 512 || seq < 0 || seq >= total) return;
-      if (typeof data !== 'string' || data.length > 70000) return;
-      const now = Date.now();
-      const times = (c.imgChunkTimes || []).filter((t) => now - t < 60000);
-      if (times.length >= 900) return;
-      times.push(now);
-      const ids = new Set(c.imgIds || []);
-      if (!ids.has(id)) {
-        if (ids.size >= 100) return;
-        ids.add(id);
-      }
-      this.setAtt(ws, { imgChunkTimes: times, imgIds: [...ids] });
-      send(partner, { type: 'img', id, name: String(name || 'image').slice(0, 120), mime, size, seq, total, data });
+      // Image transfer removed 2026-12-15 (text-only chat). Drop silently.
       return;
     }
     if (m.type === 'image' || m.type === 'file' || m.type === 'media') {
       return;
     }
     if (m.type === 'rtc') {
-      // WebRTC signaling relay: SDP / ICE / call-control messages only.
-      // Media and files travel peer-to-peer and never touch this server.
-      if (!c.partnerSession) return;
-      const partner = this.bySession(c.partnerSession);
-      if (!partner) return;
-      const data = m.data;
-      if (!data || typeof data.kind !== 'string') return;
-      // Minor media-disable, enforced server-side: when either side's stated
-      // age suggests a minor, NO rtc signaling is relayed in this room at
-      // all — no call-req/call-accept, no SDP/ICE, so no data channel (and
-      // therefore no images) can be established either. Text chat (msg)
-      // is unaffected.
-      if (c.mediaDisabled) return;
-      const size = JSON.stringify(data).length;
-      if (size > 32768) return;
-      const now = Date.now();
-      const times = (c.rtcTimes || []).filter((t) => now - t < 60000);
-      if (times.length >= 120) return;
-      times.push(now);
-      this.setAtt(ws, { rtcTimes: times });
-      send(partner, { type: 'rtc', data });
+      // Voice/video calls removed 2026-12-15 (text-only chat). Drop silently.
       return;
     }
     if (m.type === 'next') {
@@ -730,7 +687,6 @@ function turnRateLimited(ip) {
   return arr.length > 10;
 }
 let turnCache = { at: 0, iceServers: [], provider: '' };
-const turnixCache = new Map(); // ip -> { at, iceServers }, 60s TTL
 
 export default {
   async fetch(request, env) {
@@ -742,18 +698,14 @@ export default {
       // Providers, operator-configured via Worker secrets (first match wins):
       //  - Metered Open Relay (free account, 20 GB/mo): METERED_APP (the app
       //    subdomain, e.g. "someonechat") + METERED_API_KEY.
-      //  - Turnix (free plan, 10 GB/mo): TURNIX_TOKEN (project API token).
-      //    Credentials are minted per request and geo-selected by client IP,
-      //    so they are cached per IP briefly, never globally.
       //  - Cloudflare TURN: TURN_KEY_ID + TURN_API_TOKEN.
       // Either way a valid Lobby-issued ticket is required (see makeTurnTicket),
       // so anonymous callers cannot mint relay credentials billed to the operator.
       const noStore = { 'Cache-Control': 'no-store' };
       const meteredApp = typeof env.METERED_APP === 'string' && /^[a-z0-9][a-z0-9-]{0,62}$/i.test(env.METERED_APP) ? env.METERED_APP : '';
       const hasMetered = !!(meteredApp && env.METERED_API_KEY);
-      const hasTurnix = !!env.TURNIX_TOKEN;
       const hasCfTurn = !!(env.TURN_KEY_ID && env.TURN_API_TOKEN);
-      if (!hasMetered && !hasTurnix && !hasCfTurn) {
+      if (!hasMetered && !hasCfTurn) {
         return Response.json({ iceServers: [] }, { headers: noStore });
       }
       const ip = request.headers.get('cf-connecting-ip') ||
@@ -763,13 +715,8 @@ export default {
       if (!(await verifyTurnTicket(env, ticket))) {
         return Response.json({ iceServers: [] }, { status: 401, headers: noStore });
       }
-      const provider = hasMetered ? 'metered:' + meteredApp : (hasTurnix ? 'turnix' : 'cloudflare');
-      if (provider === 'turnix') {
-        const hit = turnixCache.get(ip);
-        if (hit && Date.now() - hit.at < 60 * 1000 && hit.iceServers.length) {
-          return Response.json({ iceServers: hit.iceServers }, { headers: noStore });
-        }
-      } else if (Date.now() - turnCache.at < 5 * 60 * 1000 && turnCache.iceServers.length && turnCache.provider === provider) {
+      const provider = hasMetered ? 'metered:' + meteredApp : 'cloudflare';
+      if (Date.now() - turnCache.at < 5 * 60 * 1000 && turnCache.iceServers.length && turnCache.provider === provider) {
         return Response.json({ iceServers: turnCache.iceServers }, { headers: noStore });
       }
       try {
@@ -785,34 +732,6 @@ export default {
           const j = await r.json();
           const list = Array.isArray(j) ? j : (j.iceServers || []);
           iceServers = list.filter((s) => s && s.urls);
-        } else if (hasTurnix) {
-          // Turnix mints per-request credentials and picks the nearest relay
-          // from X-TURN-CLIENT-IP; without it the node would be chosen by
-          // this Worker's egress location, wrong for the actual caller.
-          // ttl must be explicit: Turnix defaults to 30s, which expires
-          // before ICE finishes gathering and TURN allocation is rejected.
-          // Mint for both free regions so a client that cannot reach one
-          // still has the other as a relay candidate.
-          const headers = { Authorization: 'Bearer ' + env.TURNIX_TOKEN, 'Content-Type': 'application/json' };
-          if (ip && ip !== 'unknown') headers['X-TURN-CLIENT-IP'] = ip;
-          const mints = await Promise.all(['us-west', 'eu-central'].map(async (region) => {
-            try {
-              const r = await fetch('https://turnix.io/api/v1/credentials/ice', {
-                method: 'POST', headers, body: JSON.stringify({ ttl: 3600, preferred_region: region }),
-              });
-              if (!r.ok) return [];
-              const j = await r.json();
-              const list = Array.isArray(j) ? j : (j.iceServers || []);
-              return list.filter((s) => s && s.urls);
-            } catch (e) { return []; }
-          }));
-          const seen = new Set();
-          iceServers = mints.flat().filter((s) => {
-            const k = JSON.stringify(s.urls);
-            if (seen.has(k)) return false;
-            seen.add(k); return true;
-          });
-          if (!iceServers.length) return Response.json({ iceServers: [] }, { headers: noStore });
         } else {
           const r = await fetch(
             'https://rtc.live.cloudflare.com/v1/turn/keys/' + env.TURN_KEY_ID + '/credentials/generate',
@@ -826,14 +745,7 @@ export default {
           const j = await r.json();
           iceServers = j.iceServers || [];
         }
-        if (iceServers.length) {
-          if (provider === 'turnix') {
-            if (turnixCache.size > 512) turnixCache.clear();
-            turnixCache.set(ip, { at: Date.now(), iceServers });
-          } else {
-            turnCache = { at: Date.now(), iceServers, provider };
-          }
-        }
+        if (iceServers.length) turnCache = { at: Date.now(), iceServers, provider };
         return Response.json({ iceServers }, { headers: noStore });
       } catch (e) {
         return Response.json({ iceServers: [] }, { headers: noStore });
