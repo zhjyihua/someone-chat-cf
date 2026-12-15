@@ -789,13 +789,30 @@ export default {
           // Turnix mints per-request credentials and picks the nearest relay
           // from X-TURN-CLIENT-IP; without it the node would be chosen by
           // this Worker's egress location, wrong for the actual caller.
-          const headers = { Authorization: 'Bearer ' + env.TURNIX_TOKEN };
+          // ttl must be explicit: Turnix defaults to 30s, which expires
+          // before ICE finishes gathering and TURN allocation is rejected.
+          // Mint for both free regions so a client that cannot reach one
+          // still has the other as a relay candidate.
+          const headers = { Authorization: 'Bearer ' + env.TURNIX_TOKEN, 'Content-Type': 'application/json' };
           if (ip && ip !== 'unknown') headers['X-TURN-CLIENT-IP'] = ip;
-          const r = await fetch('https://turnix.io/api/v1/credentials/ice', { method: 'POST', headers });
-          if (!r.ok) return Response.json({ iceServers: [] }, { headers: noStore });
-          const j = await r.json();
-          const list = Array.isArray(j) ? j : (j.iceServers || []);
-          iceServers = list.filter((s) => s && s.urls);
+          const mints = await Promise.all(['us-west', 'eu-central'].map(async (region) => {
+            try {
+              const r = await fetch('https://turnix.io/api/v1/credentials/ice', {
+                method: 'POST', headers, body: JSON.stringify({ ttl: 3600, preferred_region: region }),
+              });
+              if (!r.ok) return [];
+              const j = await r.json();
+              const list = Array.isArray(j) ? j : (j.iceServers || []);
+              return list.filter((s) => s && s.urls);
+            } catch (e) { return []; }
+          }));
+          const seen = new Set();
+          iceServers = mints.flat().filter((s) => {
+            const k = JSON.stringify(s.urls);
+            if (seen.has(k)) return false;
+            seen.add(k); return true;
+          });
+          if (!iceServers.length) return Response.json({ iceServers: [] }, { headers: noStore });
         } else {
           const r = await fetch(
             'https://rtc.live.cloudflare.com/v1/turn/keys/' + env.TURN_KEY_ID + '/credentials/generate',
