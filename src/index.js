@@ -8,8 +8,11 @@
 const LANGS = ['en', 'ja', 'ko', 'zh'];
 const MAX_MSG_LEN = 500;
 const MAX_PER_IP = 3;
-const REPORT_BAN_THRESHOLD = 3;
+const REPORT_BAN_THRESHOLD = 3; // distinct reporter IPs required (H3)
 const REPORT_BAN_MS = 24 * 60 * 60 * 1000;
+const REPORT_WINDOW_MS = 24 * 60 * 60 * 1000; // distinct reporters counted within 24h
+const REPORT_RATE_MAX = 3; // report actions per connection per minute
+const BLOCK_PERSIST_MS = 7 * 24 * 60 * 60 * 1000; // reported/blocked pair exclusion lifetime
 const CROSS_LANG_MS = 20000;
 const RESUME_GRACE_MS = 45000; // same-tab refresh / reconnect window (darekato parity)
 const NEXT_LIMIT_COUNT = 15; // partner skips inside the window that trigger a restriction
@@ -134,7 +137,7 @@ export class Lobby {
       sessionId, ip, lang: 'en', clientId: '',
       profile: { nickname: '', age: '', gender: '' },
       state: 'idle', partnerSession: null, roomId: null,
-      blocked: [], msgTimes: [], joinedAt: 0, stage2Sent: false, mediaDisabled: false,
+      blocked: [], blockedClients: [], msgTimes: [], reportTimes: [], joinedAt: 0, stage2Sent: false, mediaDisabled: false,
     });
     send(server, { type: 'hello', sessionId });
     this.broadcastOnline();
@@ -157,12 +160,12 @@ export class Lobby {
     const tokenA = crypto.randomUUID(), tokenB = crypto.randomUUID();
     await this.saveSess(a, {
       sessionId: a.sessionId, roomId, partnerSession: b.sessionId, partnerClientId: b.clientId,
-      initiator: true, profile: a.profile, lang: a.lang, ip: a.ip, blocked: a.blocked || [],
+      initiator: true, profile: a.profile, lang: a.lang, ip: a.ip, blocked: a.blocked || [], blockedClients: a.blockedClients || [],
       resumeToken: tokenA, mediaDisabled, disconnectedAt: 0,
     });
     await this.saveSess(b, {
       sessionId: b.sessionId, roomId, partnerSession: a.sessionId, partnerClientId: a.clientId,
-      initiator: false, profile: b.profile, lang: b.lang, ip: b.ip, blocked: b.blocked || [],
+      initiator: false, profile: b.profile, lang: b.lang, ip: b.ip, blocked: b.blocked || [], blockedClients: b.blockedClients || [],
       resumeToken: tokenB, mediaDisabled, disconnectedAt: 0,
     });
     send(wsA, { type: 'matched', partner: b.profile, partnerLang: b.lang, crossLang, initiator: true, roomId, resumeToken: tokenA, mediaDisabled });
@@ -190,13 +193,33 @@ export class Lobby {
     return 0;
   }
 
+  // A pair is excluded when either side blocked/reported the other, by
+  // session (same socket) or by clientId (survives reconnects, persisted
+  // under blk:<clientId> for BLOCK_PERSIST_MS).
+  isBlockedPair(a, b) {
+    return (a.blocked || []).includes(b.sessionId) || (b.blocked || []).includes(a.sessionId) ||
+      (!!b.clientId && (a.blockedClients || []).includes(b.clientId)) ||
+      (!!a.clientId && (b.blockedClients || []).includes(a.clientId));
+  }
+  async loadBlockedClients(clientId) {
+    if (!clientId) return [];
+    const rec = await this.ctx.storage.get('blk:' + clientId);
+    const now = Date.now();
+    return (Array.isArray(rec) ? rec : []).filter((e) => e && e.id && e.exp > now).map((e) => e.id).slice(-100);
+  }
+  async saveBlockedClients(clientId, ids) {
+    if (!clientId) return;
+    const exp = Date.now() + BLOCK_PERSIST_MS;
+    await this.ctx.storage.put('blk:' + clientId, [...new Set(ids)].slice(-100).map((id) => ({ id, exp })));
+  }
+
   async tryMatch(ws) {
     const c = this.att(ws);
     for (const other of this.sockets()) {
       if (other === ws) continue;
       const o = this.att(other);
       if (o.state !== 'waiting' || o.lang !== c.lang) continue;
-      if (c.blocked.includes(o.sessionId) || o.blocked.includes(c.sessionId)) continue;
+      if (this.isBlockedPair(c, o)) continue;
       await this.pairUp(ws, other, false);
       return true;
     }
@@ -251,7 +274,7 @@ export class Lobby {
       if (now - a.joinedAt < CROSS_LANG_MS) continue;
       const partner = waiting.find(({ a: o }) =>
         o.sessionId !== a.sessionId && !used.has(o.sessionId) &&
-        !a.blocked.includes(o.sessionId) && !o.blocked.includes(a.sessionId));
+        !this.isBlockedPair(a, o));
       if (!partner) continue;
       used.add(a.sessionId); used.add(partner.a.sessionId);
       await this.pairUp(ws, partner.ws, a.lang !== partner.a.lang);
@@ -302,7 +325,7 @@ export class Lobby {
     this.setAtt(ws, {
       sessionId: s.sessionId, clientId, lang: s.lang, profile: s.profile,
       state: 'chatting', partnerSession: s.partnerSession, roomId,
-      blocked: s.blocked || [], mediaDisabled: !!s.mediaDisabled,
+      blocked: s.blocked || [], blockedClients: s.blockedClients || [], mediaDisabled: !!s.mediaDisabled,
     });
     await this.saveSess(this.att(ws), { disconnectedAt: 0 });
     const hist = (await this.ctx.storage.get('hist:' + roomId)) || [];
@@ -323,27 +346,77 @@ export class Lobby {
   async handleReport(ws) {
     const c = this.att(ws);
     if (!c.partnerSession) return;
+    // Rate-limit the report action itself (per connection, per minute).
+    const now = Date.now();
+    const rtimes = (c.reportTimes || []).filter((t) => now - t < 60000);
+    if (rtimes.length >= REPORT_RATE_MAX) { send(ws, { type: 'warn', code: 'rate_limit' }); return; }
+    rtimes.push(now);
+    this.setAtt(ws, { reportTimes: rtimes });
+
     const partner = this.bySession(c.partnerSession);
-    const p = partner ? this.att(partner) : { sessionId: c.partnerSession, ip: 'unknown' };
+    const p = partner ? this.att(partner) : null;
+    // Resolve the reported side even if its socket already dropped into the
+    // resume grace window, via the sess records (real IP + clientId).
+    let reportedIp = p ? p.ip : 'unknown';
+    let reportedClientId = p ? (p.clientId || '') : '';
+    const reportedSession = c.partnerSession;
+    if (!p && c.clientId) {
+      const mySess = await this.ctx.storage.get('sess:' + c.clientId);
+      if (mySess && mySess.partnerClientId) {
+        reportedClientId = mySess.partnerClientId;
+        const pSess = await this.ctx.storage.get('sess:' + reportedClientId);
+        if (pSess && pSess.ip) reportedIp = pSess.ip;
+      }
+    }
     const history = (await this.ctx.storage.get('hist:' + c.roomId)) || [];
     const entry = {
       ts: new Date().toISOString(),
       reporterSession: c.sessionId,
-      reportedSession: p.sessionId,
+      reportedSession,
       reporterIp: c.ip,
-      reportedIp: p.ip,
+      reportedIp,
+      reporterClientId: c.clientId || '',
+      reportedClientId,
       last20: history.slice(-20),
     };
     const reports = (await this.ctx.storage.get('reports')) || [];
     reports.push(entry);
     await this.ctx.storage.put('reports', reports.slice(-100));
-    const n = ((await this.ctx.storage.get('rc:' + p.ip)) || 0) + 1;
-    await this.ctx.storage.put('rc:' + p.ip, n);
-    if (n >= REPORT_BAN_THRESHOLD) {
-      await this.ctx.storage.put('ban:' + p.ip, Date.now() + REPORT_BAN_MS);
+
+    // Mutual exclusion: this pair is never matched together again (session
+    // lists for the current sockets + persisted clientId lists), cutting the
+    // rematch-and-report-again loop.
+    const myBlockedClients = [...new Set([...(c.blockedClients || []), ...(reportedClientId ? [reportedClientId] : [])])].slice(-100);
+    this.setAtt(ws, { blocked: [...(c.blocked || []), reportedSession].slice(-100), blockedClients: myBlockedClients });
+    await this.saveBlockedClients(c.clientId, myBlockedClients);
+    if (partner && p) {
+      const pBlockedClients = [...new Set([...(p.blockedClients || []), ...(c.clientId ? [c.clientId] : [])])].slice(-100);
+      this.setAtt(partner, { blocked: [...(p.blocked || []), c.sessionId].slice(-100), blockedClients: pBlockedClients });
+      await this.saveBlockedClients(p.clientId, pBlockedClients);
+    }
+
+    // Ban only when >= REPORT_BAN_THRESHOLD *distinct* reporter IPs reported
+    // this IP within REPORT_WINDOW_MS. rc:<ip> stores {reporters:[{ip,ts}]};
+    // legacy numeric counters are ignored (they cannot prove distinct
+    // reporters). The counter is cleared when a ban triggers, so one fresh
+    // report after a ban expires cannot re-ban. ban:<ip> format is unchanged.
+    let bannedNow = false;
+    if (reportedIp && reportedIp !== 'unknown') {
+      const raw = await this.ctx.storage.get('rc:' + reportedIp);
+      const reporters = (raw && Array.isArray(raw.reporters) ? raw.reporters : [])
+        .filter((r) => r && r.ip && now - r.ts < REPORT_WINDOW_MS);
+      const existing = reporters.find((r) => r.ip === c.ip);
+      if (existing) existing.ts = now; else reporters.push({ ip: c.ip, ts: now });
+      if (reporters.length >= REPORT_BAN_THRESHOLD) {
+        await this.ctx.storage.put('ban:' + reportedIp, now + REPORT_BAN_MS);
+        await this.ctx.storage.delete('rc:' + reportedIp);
+        bannedNow = true;
+      } else {
+        await this.ctx.storage.put('rc:' + reportedIp, { reporters });
+      }
     }
     await this.endRoom(ws, 'reported', 'partner_left');
-    if (partner && (await this.isBanned(p.ip))) {
+    if (partner && (bannedNow || (await this.isBanned(reportedIp)))) {
       send(partner, { type: 'banned' });
       try { partner.close(4003, 'banned'); } catch (e) { /* gone */ }
     }
@@ -354,13 +427,13 @@ export class Lobby {
     const reports = (await this.ctx.storage.get('reports')) || [];
     const banKeys = await this.ctx.storage.list({ prefix: 'ban:' });
     const bans = [...banKeys.entries()].map(([k, until]) => ({ ip: k.slice(4), until: new Date(until).toISOString() }));
-    return Response.json({ reports, bans });
+    return Response.json({ reports, bans }, { headers: { 'Cache-Control': 'no-store' } });
   }
   async adminBan(request) {
     let body;
-    try { body = await request.json(); } catch (e) { return new Response('bad request', { status: 400 }); }
+    try { body = await request.json(); } catch (e) { return new Response('bad request', { status: 400, headers: { 'Cache-Control': 'no-store' } }); }
     const ip = String(body.ip || '');
-    if (!ip) return new Response('bad request: ip required', { status: 400 });
+    if (!ip) return new Response('bad request: ip required', { status: 400, headers: { 'Cache-Control': 'no-store' } });
     const ms = (parseFloat(body.hours) || 24) * 3600 * 1000;
     const until = Date.now() + ms;
     await this.ctx.storage.put('ban:' + ip, until);
@@ -370,7 +443,7 @@ export class Lobby {
         try { ws.close(4003, 'banned'); } catch (e) { /* gone */ }
       }
     }
-    return Response.json({ ok: true, ip, until: new Date(until).toISOString() });
+    return Response.json({ ok: true, ip, until: new Date(until).toISOString() }, { headers: { 'Cache-Control': 'no-store' } });
   }
 
   // ---------- socket events ----------
@@ -383,10 +456,12 @@ export class Lobby {
     if (m.type === 'join') {
       if (m.adult !== true) { send(ws, { type: 'error', code: 'adult_required' }); return; }
       if (await this.isBanned(c.ip)) { send(ws, { type: 'banned' }); ws.close(4003, 'banned'); return; }
+      const joinClientId = cleanClientId(m.clientId);
       this.setAtt(ws, {
         lang: LANGS.includes(m.lang) ? m.lang : 'en',
         profile: sanitizeProfile(m.profile),
-        clientId: cleanClientId(m.clientId),
+        clientId: joinClientId,
+        blockedClients: await this.loadBlockedClients(joinClientId),
       });
       if (c.partnerSession) await this.endRoom(ws, null, 'partner_left');
       await this.enqueue(ws);
@@ -488,7 +563,11 @@ export class Lobby {
     }
     if (m.type === 'block') {
       if (c.partnerSession) {
-        this.setAtt(ws, { blocked: [...(c.blocked || []), c.partnerSession] });
+        const blockPartner = this.bySession(c.partnerSession);
+        const bp = blockPartner ? this.att(blockPartner) : null;
+        const blockedClients = [...new Set([...(c.blockedClients || []), ...(bp && bp.clientId ? [bp.clientId] : [])])].slice(-100);
+        this.setAtt(ws, { blocked: [...(c.blocked || []), c.partnerSession].slice(-100), blockedClients });
+        await this.saveBlockedClients(c.clientId, blockedClients);
         await this.endRoom(ws, null, 'partner_left');
         await this.noteSkip(c.ip);
       }
@@ -512,11 +591,42 @@ export class Lobby {
   }
 }
 
-function adminOk(request, env) {
+// Admin auth (H4): header-only token (x-admin-token or Authorization: Bearer),
+// compared in constant time over SHA-256 digests. Query-string tokens are
+// rejected: they leak into logs, browser history and Referer headers.
+async function sha256Bytes(s) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)));
+}
+async function adminOk(request, env) {
   if (!env.ADMIN_TOKEN) return false;
-  const url = new URL(request.url);
-  const t = url.searchParams.get('token') || request.headers.get('x-admin-token') || '';
-  return t === env.ADMIN_TOKEN;
+  const auth = request.headers.get('authorization') || '';
+  const bearer = /^Bearer\s+(.+)$/i.exec(auth);
+  const t = request.headers.get('x-admin-token') || (bearer ? bearer[1].trim() : '') || '';
+  if (!t) return false;
+  const [a, b] = await Promise.all([sha256Bytes(t), sha256Bytes(env.ADMIN_TOKEN)]);
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a[i] ^ b[i];
+  return diff === 0;
+}
+// Per-IP admin auth failure limiter: >=10 failures within a minute -> 429.
+// Kept in isolate memory, so it resets when the isolate restarts and is
+// per-isolate rather than global; add a Cloudflare Rate Limiting rule on
+// /admin/* as the outer layer.
+const adminFailures = new Map(); // ip -> [failure timestamps]
+function adminRateLimited(ip) {
+  const now = Date.now();
+  const arr = (adminFailures.get(ip) || []).filter((t) => now - t < 60000);
+  if (arr.length) adminFailures.set(ip, arr); else adminFailures.delete(ip);
+  return arr.length >= 10;
+}
+function noteAdminFailure(ip) {
+  const now = Date.now();
+  const arr = (adminFailures.get(ip) || []).filter((t) => now - t < 60000);
+  arr.push(now);
+  adminFailures.set(ip, arr);
+  if (adminFailures.size > 10000) {
+    for (const [k, v] of adminFailures) if (!v.some((t) => now - t < 60000)) adminFailures.delete(k);
+  }
 }
 
 export default {
@@ -548,10 +658,21 @@ export default {
     }
 
     if (url.pathname === '/admin/reports' || url.pathname === '/admin/ban') {
-      if (!env.ADMIN_TOKEN) return new Response('admin disabled', { status: 404 });
-      if (!adminOk(request, env)) return new Response('unauthorized', { status: 401 });
+      const noStore = { 'Cache-Control': 'no-store' };
+      if (!env.ADMIN_TOKEN) return new Response('admin disabled', { status: 404, headers: noStore });
+      const ip = request.headers.get('cf-connecting-ip') ||
+        (request.headers.get('x-forwarded-for') || '').split(',')[0].trim() || 'unknown';
+      if (adminRateLimited(ip)) return new Response('too many attempts', { status: 429, headers: noStore });
+      if (!(await adminOk(request, env))) {
+        noteAdminFailure(ip);
+        return new Response('unauthorized', { status: 401, headers: noStore });
+      }
+      adminFailures.delete(ip);
       const stub = env.LOBBY.get(env.LOBBY.idFromName('global'));
-      return stub.fetch(request);
+      const res = await stub.fetch(request);
+      const headers = new Headers(res.headers);
+      headers.set('Cache-Control', 'no-store');
+      return new Response(res.body, { status: res.status, statusText: res.statusText, headers });
     }
 
     if (request.headers.get('Upgrade') === 'websocket') {
