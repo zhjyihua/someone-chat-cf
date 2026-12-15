@@ -806,6 +806,26 @@ function startCallTimer(){
   },500);
 }
 function stopCallTimer(){clearInterval(callTimerInt);callTimerInt=null;$("calltimer").textContent="00:00";}
+// Connection diagnostics, only with ?debug in the URL: shows which ICE
+// candidate types this device gathered (host/srflx/relay) and which pair
+// won, so a real-device test produces evidence instead of a guess.
+const DBG_ICE=new URLSearchParams(location.search).has("debug");
+let dbgEl=null;const dbgCand={};
+function dbgIce(line){
+  if(!DBG_ICE)return;
+  if(!dbgEl){dbgEl=document.createElement("div");dbgEl.style.cssText="position:fixed;left:8px;right:8px;bottom:8px;z-index:9999;background:rgba(10,10,20,.92);color:#9fe8a9;font:11px/1.5 monospace;padding:8px 10px;border-radius:10px;max-height:38vh;overflow:auto;white-space:pre-wrap;word-break:break-all";document.body.appendChild(dbgEl);}
+  const d=document.createElement("div");d.textContent=new Date().toTimeString().slice(0,8)+" "+line;dbgEl.appendChild(d);
+  while(dbgEl.children.length>40)dbgEl.removeChild(dbgEl.firstChild);
+  dbgEl.scrollTop=dbgEl.scrollHeight;
+}
+async function dbgSelectedPair(){
+  if(!DBG_ICE||!pc)return;
+  try{
+    const stats=await pc.getStats();let pair=null;const byId={};
+    stats.forEach(s=>{byId[s.id]=s;if(s.type==="candidate-pair"&&(s.selected||s.state==="succeeded"))pair=s;});
+    if(pair){const l=byId[pair.localCandidateId],r=byId[pair.remoteCandidateId];dbgIce("selected pair: local="+(l?l.candidateType:"?")+" remote="+(r?r.candidateType:"?"));}
+  }catch(e){}
+}
 const STUN_SERVERS=[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun1.l.google.com:19302"},{urls:"stun:stun.cloudflare.com:3478"}];
 const PUBLIC_TURN={urls:["turn:openrelay.metered.ca:80","turn:openrelay.metered.ca:443","turn:openrelay.metered.ca:80?transport=tcp","turns:openrelay.metered.ca:443?transport=tcp"],username:"openrelayproject",credential:"openrelayproject"};
 let iceServers=STUN_SERVERS.concat([PUBLIC_TURN]);
@@ -818,7 +838,8 @@ let earlyRtc=[];
 async function refreshIce(){
   iceServers=STUN_SERVERS.concat([PUBLIC_TURN]);
   if(!turnTicket||mediaDisabledNow)return;
-  try{const r=await fetch("/turn-creds?t="+encodeURIComponent(turnTicket));const j=await r.json();if(j.iceServers&&j.iceServers.length)iceServers=STUN_SERVERS.concat(j.iceServers);}catch(e){}
+  try{const r=await fetch("/turn-creds?t="+encodeURIComponent(turnTicket));const j=await r.json();if(j.iceServers&&j.iceServers.length)iceServers=STUN_SERVERS.concat(j.iceServers).concat([PUBLIC_TURN]);}catch(e){}
+  dbgIce("iceServers: "+iceServers.map(s=>Array.isArray(s.urls)?s.urls.join(","):s.urls).join(" | "));
 }
 function setupPeerWithIce(){
   refreshIce().then(()=>{setupPeer();const q=earlyRtc;earlyRtc=[];q.forEach(d=>handleRtc(d));setRtcButtons();});
@@ -828,10 +849,11 @@ function setupPeer(){
   teardownPeer();
   pc=new RTCPeerConnection({iceServers});
   pendingIce=[];
-  pc.onicecandidate=(e)=>{if(e.candidate){rtcSend({kind:"ice",candidate:e.candidate});}};
-  pc.oniceconnectionstatechange=()=>{};
+  pc.onicecandidate=(e)=>{if(e.candidate){rtcSend({kind:"ice",candidate:e.candidate});if(DBG_ICE){const m=/ typ (\w+)/.exec(e.candidate.candidate||"");const t=m?m[1]:"?";dbgCand[t]=(dbgCand[t]||0)+1;dbgIce("candidate "+t+" (host:"+(dbgCand.host||0)+" srflx:"+(dbgCand.srflx||0)+" relay:"+(dbgCand.relay||0)+")");}}else dbgIce("candidate gathering done");};
+  pc.oniceconnectionstatechange=()=>{dbgIce("ice: "+pc.iceConnectionState);};
   pc.onconnectionstatechange=()=>{
-    if(pc.connectionState==="connected"&&!p2pReady){p2pReady=true;sysMsg(rt().p2pReady);setRtcButtons();}
+    dbgIce("connection: "+pc.connectionState);
+    if(pc.connectionState==="connected"&&!p2pReady){p2pReady=true;sysMsg(rt().p2pReady);setRtcButtons();dbgSelectedPair();}
     if(pc.connectionState==="failed"){sysMsg(rt().p2pFail);if(isInitiator){pc.createOffer({iceRestart:true}).then(o=>pc.setLocalDescription(o)).then(()=>rtcSend({kind:"offer",sdp:pc.localDescription})).catch(()=>{});}}
   };
   pc.ontrack=(e)=>{if(callState!=="in-call")return;const v=$("remotevideo");if(v.srcObject!==e.streams[0])v.srcObject=e.streams[0];};
