@@ -806,8 +806,23 @@ function startCallTimer(){
   },500);
 }
 function stopCallTimer(){clearInterval(callTimerInt);callTimerInt=null;$("calltimer").textContent="00:00";}
-let iceServers=[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun1.l.google.com:19302"}];
-fetch("/turn-creds").then(r=>r.json()).then(j=>{if(j.iceServers&&j.iceServers.length)iceServers=iceServers.concat(j.iceServers);}).catch(()=>{});
+const STUN_SERVERS=[{urls:"stun:stun.l.google.com:19302"},{urls:"stun:stun1.l.google.com:19302"},{urls:"stun:stun.cloudflare.com:3478"}];
+const PUBLIC_TURN={urls:["turn:openrelay.metered.ca:80","turn:openrelay.metered.ca:443","turn:openrelay.metered.ca:80?transport=tcp","turns:openrelay.metered.ca:443?transport=tcp"],username:"openrelayproject",credential:"openrelayproject"};
+let iceServers=STUN_SERVERS.concat([PUBLIC_TURN]);
+let turnTicket="";
+let earlyRtc=[];
+// Own-account TURN credentials are only minted for a matched session: the
+// server sends a short-lived ticket with matched/resumed, exchanged here
+// before the peer connection is created. STUN + the public relay stay as
+// fallbacks when no ticket or no TURN key is configured.
+async function refreshIce(){
+  iceServers=STUN_SERVERS.concat([PUBLIC_TURN]);
+  if(!turnTicket||mediaDisabledNow)return;
+  try{const r=await fetch("/turn-creds?t="+encodeURIComponent(turnTicket));const j=await r.json();if(j.iceServers&&j.iceServers.length)iceServers=STUN_SERVERS.concat(j.iceServers);}catch(e){}
+}
+function setupPeerWithIce(){
+  refreshIce().then(()=>{setupPeer();const q=earlyRtc;earlyRtc=[];q.forEach(d=>handleRtc(d));setRtcButtons();});
+}
 function setupPeer(){
   try{
   teardownPeer();
@@ -842,7 +857,7 @@ function sdpHasActiveMedia(sdp){
   return false;
 }
 async function handleRtc(d){
-  if(!pc)return;
+  if(!pc){if(earlyRtc.length<50)earlyRtc.push(d);return;}
   try{
     if(d.kind==="offer"){
       // Media renegotiation requires local consent (accepted incoming call or
@@ -1052,11 +1067,11 @@ function hookRtc(){
     if(m.type==="matched"||m.type==="resumed"){isInitiator=!!m.initiator;mediaDisabledNow=!!m.mediaDisabled;}
     if(m.type==="rtc"){handleRtc(m.data);return;}
     if(prev)prev(ev);
-    if(m.type==="matched"){resetChatMedia();mediaDisabledNow=!!m.mediaDisabled;applyMediaUI();setupPeer();setRtcButtons();}
-    if(m.type==="resumed"){applyMediaUI();setupPeer();setRtcButtons();}
+    if(m.type==="matched"){turnTicket=m.turnTicket||"";earlyRtc=[];resetChatMedia();mediaDisabledNow=!!m.mediaDisabled;applyMediaUI();setupPeerWithIce();}
+    if(m.type==="resumed"){turnTicket=m.turnTicket||"";earlyRtc=[];applyMediaUI();setupPeerWithIce();}
     if(m.type==="partner_reconnecting"){teardownPeer();}
-    if(m.type==="partner_back"){setupPeer();setRtcButtons();}
-    if(m.type==="ended"||m.type==="banned"){teardownPeer();resetChatMedia();}
+    if(m.type==="partner_back"){if(m.turnTicket)turnTicket=m.turnTicket;earlyRtc=[];setupPeerWithIce();}
+    if(m.type==="ended"||m.type==="banned"){turnTicket="";earlyRtc=[];teardownPeer();resetChatMedia();}
   };
 }
 hookRtc();
