@@ -1,0 +1,5 @@
+# Secrets and local tooling state — never commit (M9)
+.dev.vars
+.dev.vars.*
+node_modules/
+.wrangler/

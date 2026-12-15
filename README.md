@@ -17,10 +17,23 @@ Connect this repo in Cloudflare dashboard → Workers & Pages → Create → Imp
 `npx wrangler deploy`.
 
 Set the `ADMIN_TOKEN` secret in the Worker's settings (Settings → Variables and Secrets)
-to enable the moderation endpoints:
+to enable the moderation endpoints. Use a random value of at least 32 characters,
+different from any local `.dev.vars` value.
 
-- `GET /admin/reports?token=...` — recent reports + active bans
-- `POST /admin/ban?token=...` with `{"ip":"1.2.3.4","hours":24}`
+The token is accepted **only** via request header (`x-admin-token` or
+`Authorization: Bearer <token>`). Query-string tokens (`?token=...`) are rejected —
+they leak into logs, browser history and Referer headers. Repeated failed attempts
+from one IP are rate-limited (429), and admin responses are sent with
+`Cache-Control: no-store`.
+
+```sh
+# Recent reports + active bans
+curl -H "x-admin-token: $ADMIN_TOKEN" https://<your-host>/admin/reports
+
+# Ban an IP for 24 hours
+curl -X POST -H "x-admin-token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"ip":"1.2.3.4","hours":24}' https://<your-host>/admin/ban
+```
 
 Without `ADMIN_TOKEN`, admin endpoints return 404.
 
@@ -29,7 +42,9 @@ Without `ADMIN_TOKEN`, admin endpoints return 404.
 - 18+ confirmation, re-checked server-side on join
 - Contact-info filter (phone numbers, emails, URLs, messenger handles) blocks the message
 - Report ends the chat and stores the last 20 messages for moderation review;
-  3 reports against one IP → 24-hour ban
-- Block prevents rematching with the same session
+  reports from 3 distinct IPs within 24 hours against one IP → 24-hour ban
+  (the counter resets when a ban triggers). Reporting also permanently
+  excludes that pair from being matched together again
+- Block prevents rematching with the same person (persisted by client ID)
 - Rate limits: ≤2 messages/sec, ≤500 chars, ≤3 connections per IP
 - Messages are relayed in memory only and never stored, except report snapshots
