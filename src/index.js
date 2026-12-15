@@ -42,16 +42,29 @@ function sanitizeProfile(p) {
   const gender = genders.includes(p.gender) ? p.gender : '';
   return { nickname: nick, age, gender };
 }
-// Original site disables images/calls when a participant's stated age suggests a minor
-// (17 or under, or "10代"). We keep our 18+ gate and add the same media disable as a backstop.
+// Original site disables images/calls when a participant's stated age suggests
+// a minor. We mirror that: no separate 18+ checkbox gate — joining only needs
+// agreement to the rules, and this age check disables media for the room.
+// Err on the side of disabling: adult spellings (25, 20多岁, 20代, 30代, adult)
+// must not trigger, minor spellings (17, 17岁, 17歳, 17세, 10代, 十几岁, teen,
+// school words, under-18 phrasings, recent birth years) must.
 function minorLikely(ageText) {
-  const s = String(ageText || '').toLowerCase();
-  if (!s) return false;
-  if (/(10代|10s|teens?|十几岁|十多岁|中学生|高校生|初中|高中|middle school|high school)/.test(s)) return true;
-  const m = s.match(/\d{1,3}/);
-  if (m) {
-    const n = parseInt(m[0], 10);
-    if (n > 0 && n <= 17) return true;
+  let s = String(ageText || '').toLowerCase();
+  if (!s.trim()) return false;
+  s = s.replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
+  // Explicit under-18 phrasings (all four languages).
+  if (/(未满|不满|未満|under\s*18|underage|18\s*未满|18歳未満|18세\s*미만|미성년|未成年|minor)/.test(s)) return true;
+  // Teen / school / decade keywords.
+  if (/(10\s*代|10\s*대|十代|10s\b|teens?|teenager|十几|十多|十[一二三四五六七]|十岁|中学生|高校生|高中生|初中生|小学生|중학생|고등학생|고교생|초등학생|middle\s*school|high\s*school|elementary|\b(jc|jk)\b|child|kid)/.test(s)) return true;
+  // Numbers: a plain age <= 17, or a birth year that makes the person <= 17.
+  const nums = s.match(/\d{1,4}/g);
+  if (nums) {
+    const year = new Date().getFullYear();
+    for (const raw of nums) {
+      const n = parseInt(raw, 10);
+      if (n >= 1900) { const age = year - n; if (age >= 0 && age <= 17) return true; }
+      else if (n > 0 && n <= 17) return true;
+    }
   }
   return false;
 }
@@ -454,7 +467,8 @@ export class Lobby {
     const c = this.att(ws);
 
     if (m.type === 'join') {
-      if (m.adult !== true) { send(ws, { type: 'error', code: 'adult_required' }); return; }
+      // No separate 18+ checkbox gate (original-site style): starting means
+      // agreeing to the rules; minor media-disable is enforced per room.
       if (await this.isBanned(c.ip)) { send(ws, { type: 'banned' }); ws.close(4003, 'banned'); return; }
       const joinClientId = cleanClientId(m.clientId);
       this.setAtt(ws, {
@@ -527,6 +541,13 @@ export class Lobby {
       if (partner) send(partner, { type: 'typing' });
       return;
     }
+    if (m.type === 'img' || m.type === 'image' || m.type === 'file' || m.type === 'media') {
+      // This protocol has no server-relayed media types (images are P2P over
+      // the data channel, whose signaling is blocked above when
+      // mediaDisabled). Refuse such types outright so a crafted client
+      // cannot smuggle media through the text path.
+      return;
+    }
     if (m.type === 'rtc') {
       // WebRTC signaling relay: SDP / ICE / call-control messages only.
       // Media and files travel peer-to-peer and never touch this server.
@@ -535,8 +556,12 @@ export class Lobby {
       if (!partner) return;
       const data = m.data;
       if (!data || typeof data.kind !== 'string') return;
-      // Media backstop: no calls at all when a participant's stated age suggests a minor.
-      if (c.mediaDisabled && (data.kind === 'call-req' || data.kind === 'call-accept')) return;
+      // Minor media-disable, enforced server-side: when either side's stated
+      // age suggests a minor, NO rtc signaling is relayed in this room at
+      // all — no call-req/call-accept, no SDP/ICE, so no data channel (and
+      // therefore no images) can be established either. Text chat (msg)
+      // is unaffected.
+      if (c.mediaDisabled) return;
       const size = JSON.stringify(data).length;
       if (size > 32768) return;
       const now = Date.now();
